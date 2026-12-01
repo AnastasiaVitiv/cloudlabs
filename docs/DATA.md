@@ -1,17 +1,13 @@
+# Збереження та читання історії (PostgreSQL)
 
-Збереження і читання історії
-Схема реляційної бази даних (PostgreSQL)
-Обрано єдину таблицю measurements замість окремих таблиць під кожен тип датчика:
+## Структура бази даних
 
-90% полів (ідентифікатор, час, координати, сире значення, прапорець аномалії) є спільними для всіх сенсорів.
+Усі датчики пишуть дані в одну таблицю `measurements`:
 
-Специфічні атрибути (fahrenheit, light_level, s3_key) зберігаються у колонці metadata JSONB.
-
-Додавання нового типу датчика (наприклад, camera) не потребує зміни схеми БД (ALTER TABLE).
-
+```sql
 CREATE TABLE IF NOT EXISTS measurements (
     id BIGSERIAL PRIMARY KEY,
-    event_id VARCHAR(64) NOT NULL,
+    event_id VARCHAR(64) NOT NULL UNIQUE,
     message_id VARCHAR(64),
     sensor_id VARCHAR(64) NOT NULL,
     sensor_type VARCHAR(32) NOT NULL,
@@ -23,40 +19,50 @@ CREATE TABLE IF NOT EXISTS measurements (
     lon DOUBLE PRECISION NOT NULL,
     metadata JSONB,
     measured_at TIMESTAMPTZ NOT NULL,
-    processed_at TIMESTAMPTZ DEFAULT NOW(),
-    CONSTRAINT uq_event_id UNIQUE (event_id)
+    processed_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_measurements_sensor_time
     ON measurements (sensor_id, measured_at DESC);
-Складений індекс (sensor_id, measured_at DESC) дозволяє виконувати фільтрацію за датчиком та сортування у зворотному хронологічному порядку за допомогою швидкого Index Scan без сортування в пам'яті.
+```
+В мене одна таблиця бо основні поля (час, координати, ідентифікатор датчика, сире та оброблене значення, прапорець аномалії) у всіх сенсорів однакові. Специфічні речі наприклад, температура у Фаренгейтах або шлях до фото в S3 зручно класти в колонку metadata. Тому якщо завтра треба буде додати датчик тиску чи CO2, не доведеться змінювати схему бази й робити нові таблиці.
 
-Приклад запиту історії та відповіді
-curl -s -H "x-api-key: <YOUR_API_KEY>" \
-  "$API_URL/sensors/sensor-temp-01/history?from=2026-11-21T00:00:00Z&to=2026-11-22T00:00:00Z&limit=2"
-Відповідь:
+Приклад запиту історії
+
+Отримуємо останній запис датчика температури:
+```bash
+curl -s -H "x-api-key: super-secret-iot-key-2026" \
+  "https://abh7mxqkqc.execute-api.eu-central-1.amazonaws.com/sensors/sensor-temp-final/history?limit=1"
+```
+
+Відповідь сервера:
+```json
 {
   "source": "postgresql",
-  "sensor_id": "sensor-temp-01",
-  "count": 2,
+  "sensor_id": "sensor-temp-final",
+  "count": 1,
   "items": [
     {
-      "sensor_id": "sensor-temp-01",
+      "event_id": "9c6c7e43-958f-457c-89b8-8b1fddbc4e47",
+      "sensor_id": "sensor-temp-final",
       "sensor_type": "temperature",
       "raw_value": 24.5,
       "unit": "C",
       "processed_value": 76.1,
       "is_anomaly": false,
-      "lat": 49.8397,
-      "lon": 24.0297,
+      "lat": 49.84,
+      "lon": 24.03,
       "metadata": {"fahrenheit": 76.1},
-      "measured_at": "2026-11-21T20:05:00+00:00"
+      "measured_at": "2026-11-25T20:25:00+00:00"
     }
   ]
 }
-Підключення до БД та проблема ліміту з'єднань у Serverless
-Функції підключаються до RDS PostgreSQL напряму через бібліотеку psycopg2.Чому кількість з'єднань є обмеженням: У PostgreSQL кожне TCP-з'єднання створює окремий процес ОС (~5–10 МБ RAM), і на малих інстансах (db.t4g.micro) ліміт становить ~80–100 з'єднань. Serverless-функції при піковому навантаженні можуть миттєво запустити сотні паралельних контейнерів, кожен з яких відкриє власне з'єднання, що призведе до відмови БД (FATAL: sorry, too many clients already).Як це вирішено в проєкті:
+```
 
-З'єднання conn винесено у глобальну область видимості Lambda для перевикористання між викликами ("теплі" старти).
+Як функція підключається до бази:
 
-На тригері SQS встановлено maximum_concurrency = 5, що жорстко обмежує максимальну кількість одночасних екземплярів processor.
+База даних закрита в приватній мережі VPC без публічної IP-адреси, тому обидві функції Processor і History підключені до тієї ж VPC, а фаєрвол бази пускає трафік на порт 5432 тільки від них. Реквізити підключення передаються через змінні середовища.
+
+Кількість одночасних з'єднань до бази є обмеженням для serverless-функцій оскільки PostgreSQL виділяє окремий системний процес і пам'ять під кожне TCP-з'єднання. На нашому інстансі 1 ГБ оперативної пам'яті і ліміт становить близько 80–100 одночасних сесій. Якщо під час сплеску трафіку AWS запустить 200 копій Lambda-функції і кожна відкриє нове з'єднання, база просто впаде з помилкою too many connections.
+
+Щоб цього не сталося, я винесла змінну з'єднання conn за межі lambda_handler. Поки контейнер Lambda «теплий», наступні виклики перевикористовують уже відкритий сокет (попередньо перевіряючи його легким запитом `SELECT 1`) і обмежила максимальну кількість одночасних копій обробника черги до 5, тому черга ніколи не створить більше 5 паралельних підключень до бази.

@@ -1,22 +1,49 @@
-# Лабораторна робота 3: Serverless-конвеєр опрацювання даних IoT-сенсорів
+# Лабораторна робота №3: Serverless-конвеєр для IoT-сенсорів
 
-## Публічна адреса приймача
-Base URL (HTTP API Gateway): `https://abh7mxqkqc.execute-api.eu-central-1.amazonaws.com`
-Прийом вимірювань: `POST https://abh7mxqkqc.execute-api.eu-central-1.amazonaws.com/measurements`
-Отримання Presigned URL (камера): `POST https://abh7mxqkqc.execute-api.eu-central-1.amazonaws.com/sensors/upload-url`
-Історія вимірювань: `GET https://abh7mxqkqc.execute-api.eu-central-1.amazonaws.com/sensors/{sensor_id}/history`
+Цей проєкт збирає телеметрію з чотирьох віртуальних датчиків, обробляє її без постійно запущених серверів в AWS і віддає історію вимірювань через REST API.
 
-## Архітектура проєкту
-Повністю безсерверний конвеєр обробки телеметрії на базі AWS (API Gateway, Lambda, SQS + DLQ, RDS PostgreSQL, DynamoDB, S3), описаний декларативно у Terraform.
+Публічна адреса приймача (розгортається через Terraform): `https://abh7mxqkqc.execute-api.eu-central-1.amazonaws.com`
 
-1. Емулятор генерує дані з 4 датчиків (`temperature`, `humidity`, `illuminance`, `camera`) з інтервалом 50–90 мс (та 10–30 с для камери).
-2. Датчик-камера завантажує знімки напряму в приватний бакет AWS S3 за одноразовим `Presigned PUT URL`, після чого надсилає лише метадані (`s3_key`).
-3. API Gateway передає запити в Ingest Lambda, яка перевіряє `x-api-key`, валідує JSON та ставить повідомлення в чергу AWS SQS (`202 Accepted`).
-4. Processor Lambda читає батчі з черги, виконує перевірку діапазонів, перерахунок одиниць, пошук аномалій і ідемпотентно зберігає дані в DynamoDB (сирі) та RDS PostgreSQL (оброблені). Некоректні повідомлення після 3 невдалих спроб потрапляють у Dead-Letter Queue (DLQ).
-5. History Lambda повертає історію за `sensor_id` та часовим діапазоном із PostgreSQL або DynamoDB (`?source=nosql`), генеруючи тимчасові `Presigned GET URL` для знімків камери.
+## Як усе влаштовано
 
-## Структура репозиторію
-* `emulator/` — багатопотоковий емулятор 4 датчиків із `Dockerfile` та інструкцією запуску.
-* `functions/` — код 4 serverless-функцій (`ingest`, `processor`, `history`, `upload_url`).
-* `terraform/` — IaC-опис усієї хмарної інфраструктури AWS.
-* `docs/` — архітектурна та технічна документація (`ARCHITECTURE.md`, `INGEST.md`, `PROCESSING.md`, `DATA.md`, `DLQ.md`, `NOSQL.md`, `BLOB.md`).
+Система складається з чотирьох частин:
+1. **Емулятор (`emulator/`)** — Docker-контейнер із Python-скриптом, який імітує роботу датчиків температури, вологості, освітленості та камери.
+2. **Приймач та черга (`functions/ingest/`)** — приймає HTTP-запити, перевіряє ключ доступу `x-api-key` і без затримок кладе сирі JSON-пакети в чергу SQS.
+3. **Обробник (`functions/processor/`)** — вичитує повідомлення з черги пакетами по 10 штук, перераховує значення, шукає аномалії та зберігає результати одразу у дві бази: приватну PostgreSQL та DynamoDB.
+4. **Читання історії та робота з фото (`functions/history/`, `functions/upload_url/`)** — віддає історію вимірювань за вказаний проміжок часу та генерує тимчасові посилання для завантаження й перегляду знімків камери в S3.
+
+## Що де лежить
+
+* `emulator/` — код генератора даних, `Dockerfile` та інструкція для запуску на 5 хвилин.
+* `functions/` — код чотирьох Lambda-функцій (`ingest`, `processor`, `history`, `upload_url`).
+* `terraform/` — опис усієї хмарної інфраструктури (мережа, бази, черги, бакет S3, ролі доступу та API Gateway).
+* `docs/` — пояснення архітектурних рішень:
+  * `ARCHITECTURE.md` — загальна схема конвеєра.
+  * `INGEST.md` — формат вхідного JSON, приклади запитів та роль черги.
+  * `PROCESSING.md` — логіка обробки, захист від дублікатів і розрахунок вартості.
+  * `DATA.md` — структура таблиці в PostgreSQL та робота з підключеннями.
+  * `DLQ.md` — як ми ловимо биті повідомлення і що з ними робити далі.
+  * `NOSQL.md` — порівняння PostgreSQL і DynamoDB для потоку телеметрії.
+  * `BLOB.md` — чому фото з камери йдуть в S3 напряму через підписані URL.
+
+## Як швидко підняти і перевірити
+
+1. Розгорнути інфраструктуру в AWS (регіон Франкфурт):
+```bash
+cd terraform
+AWS_PROFILE=aws-lab-new AWS_DEFAULT_REGION=eu-central-1 \
+  TF_VAR_api_key="super-secret-iot-key-2026" \
+  TF_VAR_db_password="StrongPassword123!" \
+  terraform apply -auto-approve
+```
+
+2. Запустити емулятор на 5 хвилин (підставивши `api_endpoint` із виводу Terraform):
+```bash
+cd ../emulator
+docker build -t iot-emulator .
+docker run --rm \
+  -e API_URL="https://abh7mxqkqc.execute-api.eu-central-1.amazonaws.com" \
+  -e API_KEY="super-secret-iot-key-2026" \
+  -e RUN_DURATION_SEC=300 \
+  iot-emulator
+```

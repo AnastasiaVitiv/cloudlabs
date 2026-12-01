@@ -1,36 +1,38 @@
-# Архітектура системи (IoT Serverless Pipeline)
+# Архітектура конвеєра
 
-## Загальна схема конвеєра
+## Як рухаються дані
+
 ```mermaid
 flowchart LR
-    Em[IoT Emulator<br/>4 sensors] -->|HTTP POST / JSON| APIGW[AWS API Gateway]
-    Cam[Camera Sensor] -->|1. Request URL| APIGW
+    Em[Емулятор<br/>3 датчики] -->|POST /measurements| APIGW[API Gateway]
+    Cam[Камера] -->|1. Запит URL| APIGW
     APIGW --> UpURL[UploadURL Lambda]
     UpURL -->|Presigned PUT URL| Cam
-    Cam -->|2. Direct Upload <= 1MB| S3[(AWS S3 Bucket)]
-    
-    APIGW --> Ingest[Ingest Lambda<br/>Auth + Validation]
-    Ingest -->|202 Accepted| SQS[[AWS SQS Main Queue]]
-    SQS -->|Batch up to 10| Proc[Processor Lambda<br/>VPC]
-    SQS -.->|After 3 failures| DLQ[[AWS SQS DLQ]]
-    
-    Proc -->|TransactWriteItems| DDB[(AWS DynamoDB<br/>Raw Data)]
-    Proc -->|INSERT ON CONFLICT| RDS[(RDS PostgreSQL<br/>Private VPC)]
-    
-    Client[Client / curl] -->|GET /history| APIGW
-    APIGW --> Hist[History Lambda<br/>VPC]
-    Hist -->|Query SQL| RDS
-    Hist -->|Query NoSQL| DDB
+    Cam -->|2. Фото JPEG до 1 МБ| S3[(Приватний S3)]
+
+    APIGW --> Ingest[Ingest Lambda]
+    Ingest -->|202 Accepted| SQS[[Черга SQS]]
+    SQS -->|Пакети по 10 шт.| Proc[Processor Lambda<br/>у приватній VPC]
+    SQS -.->|Після 3 помилок| DLQ[[Черга DLQ]]
+
+    Proc -->|Сирі дані| DDB[(DynamoDB)]
+    Proc -->|Оброблені дані| RDS[(PostgreSQL<br/>у приватній VPC)]
+
+    Client[Клієнт / curl] -->|GET /history| APIGW
+    APIGW --> Hist[History Lambda<br/>у приватній VPC]
+    Hist --> RDS
+    Hist --> DDB
     Hist -.->|Presigned GET URL| S3
 ```
 
-## Призначення компонентів
-* **IoT Emulator:** багатопотоковий генератор телеметрії (температура, вологість, освітленість із періодом 20–100 мс та камера з періодом 10–30 с).
-* **API Gateway (HTTP API):** єдина публічна точка входу для прийому вимірювань, видачі URL для завантаження фото та читання історії.
-* **Ingest Lambda:** перевіряє заголовок `x-api-key`, валідує JSON та ставить повідомлення в чергу без важкої обробки.
-* **AWS SQS + DLQ:** буферизує потік подій, згладжує пікові навантаження та ізолює збійні повідомлення після 3 невдалих спроб.
-* **Processor Lambda:** виконує бізнес-логіку обробки (перерахунок одиниць, пошук аномалій) та атомарно записує дані в DynamoDB і приватну PostgreSQL.
-* **Amazon DynamoDB:** зберігає первинні сирі вимірювання (`PK: sensor_id`, `SK: measured_at`) із глобальною дедуплікацією за `event_id`.
-* **Amazon RDS (PostgreSQL):** зберігає структуровані та оброблені дані у приватній підмережі VPC.
-* **Amazon S3:** приватне сховище для JPEG-знімків камери (доступ лише через тимчасові Presigned URLs).
-* **History Lambda:** повертає історію за `sensor_id` та часовим діапазоном із PostgreSQL або DynamoDB (`?source=nosql`).
+## Хто за що відповідає
+
+Емулятор - звичайний Python-скрипт у Docker. Працює у 4 потоки: три датчики шлють показники кожні 50–90 мс, а камера робить знімок раз на 15 секунд.
+API Gateway (HTTP API) - єдина публічна точка входу. Приймає запити від датчиків і клієнтів та перенаправляє їх на відповідну Lambda-функцію.
+Ingest Lambda - перевіряє заголовок `x-api-key` і валідує вхідний JSON. Вона нічого не рахує і не ходить у бази — просто кидає пакет у чергу SQS і одразу відповідає `202 Accepted`.
+Черга SQS + DLQ - буфер між приймачем і обробником. Якщо датчики почнуть слати дані дуже швидко, черга притримає їх, щоб не покласти базу. Повідомлення, які впали 3 рази поспіль, відлітають у Dead-Letter Queue.
+Processor Lambda - основний робочий процес. Запускається автоматично, коли в черзі з'являються дані. Перевіряє межі значень, переводить Цельсії у Фаренгейти, шукає аномалії та пише результат у дві бази.
+PostgreSQL (RDS) - реляційна база для структурованих та оброблених вимірювань. Вона повністю закрита від інтернету всередині приватної підмережі VPC.
+DynamoDB - швидка NoSQL-таблиця, куди складаються первинні сирі пакети в тому вигляді, в якому вони прийшли від датчиків.
+S3 бакет - приватне сховище для фотографій з камери. Доступ до файлів відкривається на 1 хвилину через тимчасові підписані посилання.
+History Lambda - віддає історію вимірювань конкретного датчика. За замовчуванням читає з PostgreSQL, але якщо додати `?source=nosql`, бере сирі записи з DynamoDB.
